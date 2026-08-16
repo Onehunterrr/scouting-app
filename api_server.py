@@ -172,6 +172,7 @@ def _ensure_user_columns(eng):
     error so this is safe to run on every startup."""
     from sqlalchemy import text
     for coldef in ("is_pro INTEGER DEFAULT 0", "role TEXT DEFAULT 'user'", "stripe_customer_id TEXT",
+                   "stripe_subscription_id TEXT",
                    "totp_secret TEXT", "totp_enabled INTEGER DEFAULT 0", "backup_codes TEXT"):
         try:
             with eng.begin() as conn:
@@ -1068,7 +1069,14 @@ import secrets
 
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_PRICE_ID = os.environ.get("STRIPE_PRICE_ID", "")
+STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 STRIPE_ENABLED = bool(STRIPE_SECRET_KEY and STRIPE_PRICE_ID)
+
+# Demo mode hands Pro to anyone who asks for it, so it has to be opted into by
+# name. It used to be the fallback for "Stripe isn't configured", which meant a
+# deploy that was merely missing its keys turned the paywall off instead of
+# closing it -- exactly the failure you don't want to make silent.
+BILLING_DEMO_MODE = os.environ.get("BILLING_DEMO_MODE", "") == "1"
 
 
 def require_pro(user=Depends(current_user)):
@@ -1082,6 +1090,15 @@ def _set_pro(uid, val):
         conn.execute(update(users_t).where(users_t.c.id == uid).values(is_pro=1 if val else 0))
 
 
+def _set_pro_by_customer(cust, val):
+    """Subscription events identify the user by Stripe customer, not by our id."""
+    if not cust:
+        return
+    with engine.begin() as conn:
+        conn.execute(update(users_t).where(users_t.c.stripe_customer_id == cust)
+                     .values(is_pro=1 if val else 0))
+
+
 @app.get("/api/me")
 def get_me(user=Depends(current_user)):
     row = _load_user(user["id"])
@@ -1093,18 +1110,28 @@ def get_me(user=Depends(current_user)):
 @app.post("/api/billing/checkout")
 def billing_checkout(user=Depends(current_user)):
     if not STRIPE_ENABLED:
-        _set_pro(user["id"], True)   # demo mode: no Stripe keys -> unlock immediately
+        if not BILLING_DEMO_MODE:
+            raise HTTPException(status_code=503, detail="Billing is not configured.")
+        _set_pro(user["id"], True)   # demo mode: explicitly opted in -> unlock
         return {"mode": "demo", "isPro": True}
     try:
         import stripe
         stripe.api_key = STRIPE_SECRET_KEY
         app_url = os.environ.get("APP_URL", "")
+        # Reuse the customer we already know about, so a user who subscribes,
+        # cancels and comes back keeps one customer record (and one card on
+        # file) instead of accumulating a new one per checkout.
+        row = _load_user(user["id"]) or {}
+        extra = {}
+        if row.get("stripe_customer_id"):
+            extra["customer"] = row["stripe_customer_id"]
         session = stripe.checkout.Session.create(
             mode="subscription",
             line_items=[{"price": STRIPE_PRICE_ID, "quantity": 1}],
             client_reference_id=str(user["id"]),
             success_url=app_url + "/app?upgraded=1",
             cancel_url=app_url + "/app",
+            **extra,
         )
         return {"mode": "stripe", "url": session.url}
     except Exception as e:
@@ -1113,8 +1140,27 @@ def billing_checkout(user=Depends(current_user)):
 
 @app.post("/api/billing/cancel")
 def billing_cancel(user=Depends(current_user)):
+    """Cancel in Stripe, not just locally.
+
+    This used to flip is_pro to 0 and stop there, which left the subscription
+    live: the user lost access and kept being charged for it. Now we tell
+    Stripe to end the subscription at the end of the period already paid for,
+    and access runs until the subscription.deleted webhook lands.
+    """
+    row = _load_user(user["id"]) or {}
+    sub = row.get("stripe_subscription_id")
+    if STRIPE_ENABLED and sub:
+        try:
+            import stripe
+            stripe.api_key = STRIPE_SECRET_KEY
+            s = stripe.Subscription.modify(sub, cancel_at_period_end=True)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Stripe error: {e}")
+        return {"isPro": True, "cancelAtPeriodEnd": True,
+                "currentPeriodEnd": s.get("current_period_end")}
+    # Demo mode, or a Pro flag set by hand with no subscription behind it.
     _set_pro(user["id"], False)
-    return {"isPro": False}
+    return {"isPro": False, "cancelAtPeriodEnd": False}
 
 
 @app.post("/api/billing/webhook")
@@ -1124,31 +1170,36 @@ async def billing_webhook(request: Request):
     subscription is cancelled. This is what makes the paywall real."""
     if not STRIPE_ENABLED:
         raise HTTPException(status_code=404, detail="Billing not configured")
+    if not STRIPE_WEBHOOK_SECRET:
+        # There is no safe unsigned path here. client_reference_id is chosen by
+        # whoever sends the request, so an unverified endpoint is a public
+        # "make me Pro" button for anyone who finds the URL. Refuse instead.
+        raise HTTPException(status_code=503,
+                            detail="Webhook signing secret is not configured.")
     import stripe
     payload = await request.body()
     sig = request.headers.get("stripe-signature")
-    secret = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
     try:
-        if secret:
-            event = stripe.Webhook.construct_event(payload, sig, secret)
-        else:
-            event = _json.loads(payload)   # dev only: no signature verification
+        event = stripe.Webhook.construct_event(payload, sig, STRIPE_WEBHOOK_SECRET)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid webhook: {e}")
     etype = event["type"]
     obj = event["data"]["object"]
     if etype == "checkout.session.completed":
         uid = obj.get("client_reference_id")
-        cust = obj.get("customer")
         if uid:
             with engine.begin() as conn:
                 conn.execute(update(users_t).where(users_t.c.id == int(uid))
-                             .values(is_pro=1, stripe_customer_id=cust))
+                             .values(is_pro=1,
+                                     stripe_customer_id=obj.get("customer"),
+                                     stripe_subscription_id=obj.get("subscription")))
     elif etype == "customer.subscription.deleted":
-        cust = obj.get("customer")
-        if cust:
-            with engine.begin() as conn:
-                conn.execute(update(users_t).where(users_t.c.stripe_customer_id == cust).values(is_pro=0))
+        _set_pro_by_customer(obj.get("customer"), False)
+    elif etype == "customer.subscription.updated":
+        # Covers the states that arrive without a deletion: a failed renewal
+        # (past_due -> unpaid) and a cancellation taking effect.
+        _set_pro_by_customer(obj.get("customer"),
+                             obj.get("status") in ("active", "trialing"))
     return {"received": True}
 
 

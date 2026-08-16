@@ -30,6 +30,9 @@ shutil.copy(os.path.join(BASE_DIR, "scouting.db"), TEST_DB)
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB}"
 os.environ["RATE_LIMIT_DISABLED"] = "1"
 os.environ["ADMIN_USERNAMES"] = "admin_user"
+# The suite reaches Pro through the no-Stripe demo path, which is now opt-in
+# rather than the default for an unconfigured deploy.
+os.environ["BILLING_DEMO_MODE"] = "1"
 
 import api_server  # noqa: E402  (env must be set before import)
 api_server.init_db(f"sqlite:///{TEST_DB}")
@@ -401,6 +404,23 @@ def test_me_and_demo_billing():
     assert client.get("/api/me", headers=h).json()["isPro"] is True
     client.post("/api/billing/cancel", headers=h)
     assert client.get("/api/me", headers=h).json()["isPro"] is False
+
+
+def test_unconfigured_billing_refuses_instead_of_granting_pro():
+    """An unconfigured deploy must close the paywall, not open it.
+
+    The old fallback treated "no Stripe keys" as "demo mode", so any logged-in
+    user could POST /api/billing/checkout and be handed Pro for free.
+    """
+    h = _auth_headers("unconfigured_billing_user")
+    was = api_server.BILLING_DEMO_MODE
+    api_server.BILLING_DEMO_MODE = False
+    try:
+        r = client.post("/api/billing/checkout", headers=h)
+        assert r.status_code == 503
+        assert client.get("/api/me", headers=h).json()["isPro"] is False
+    finally:
+        api_server.BILLING_DEMO_MODE = was
 
 
 def test_ledger_is_pro_gated_and_flows():

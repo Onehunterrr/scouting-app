@@ -4319,7 +4319,20 @@ async function featCancelSub() {
   const st = document.getElementById("set-billing-status");
   try {
     const r = await apiFetch("/api/billing/cancel", { method: "POST" });
-    if (r.ok) { featMe.isPro = false; featApplyRole(); if (st) { st.textContent = "Your subscription has been cancelled."; st.className = "feat-status ok"; } }
+    if (r.ok) {
+      // A real Stripe cancellation runs to the end of the period already paid
+      // for, so Pro stays on until the webhook clears it. Trust the server's
+      // isPro rather than assuming access ends the moment we click.
+      const d = await r.json().catch(() => ({ isPro: false }));
+      featMe.isPro = !!d.isPro;
+      featApplyRole();
+      if (st) {
+        st.textContent = d.cancelAtPeriodEnd
+          ? "Your subscription is cancelled and will not renew. Pro stays active until the end of the period you've paid for."
+          : "Your subscription has been cancelled.";
+        st.className = "feat-status ok";
+      }
+    }
   } catch (e) {}
 }
 
