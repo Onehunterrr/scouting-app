@@ -6,3 +6,6 @@ __pycache__/
 
 # Production database dumps -- contain password hashes and TOTP secrets
 prod_backup_*.json
+
+# Operational scripts that hardcode real production usernames -- never publish
+purge_test_users.py
