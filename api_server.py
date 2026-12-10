@@ -186,6 +186,12 @@ def init_db(url=None):
     own URL; normal startup uses env DATABASE_URL or the sqlite default."""
     global engine, _raw_players, _scored_cache, _sorted_cache
     url = url or os.environ.get("DATABASE_URL") or default_db_url()
+    # SQLAlchemy 2.1 maps a bare postgresql:// URL to psycopg (v3); we ship
+    # psycopg2-binary, so name the driver explicitly.
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            url = "postgresql+psycopg2://" + url[len(prefix):]
+            break
     if url.startswith("sqlite:///") and "/tmp/" in url:
         print("[init_db] WARNING: database lives under /tmp and will be erased "
               "on the next restart. Attach a volume or set DATABASE_URL.")
